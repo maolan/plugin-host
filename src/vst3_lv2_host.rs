@@ -451,6 +451,12 @@ fn create_vst3_gui(
         }
     }
 
+    // The plugin talks to X over its own connection: the container must exist on the server
+    // before its id is handed over, or the plugin's first request on it fails with BadWindow.
+    unsafe {
+        x11_ffi::XSync(display, 0);
+    }
+
     processor.gui_create("X11EmbedWindowID").map_err(|e| {
         unsafe {
             x11_ffi::XDestroyWindow(display, window);
@@ -1085,6 +1091,9 @@ pub fn run_vst3(args: Vst3RunArgs) {
                 }
                 _ => Err(format!("Unknown request type: {}", req)),
             };
+            if let Err(ref e) = result {
+                eprintln!("maolan-plugin-host: request {req} failed: {e}");
+            }
             header
                 .request_status
                 .store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
@@ -1094,6 +1103,13 @@ pub fn run_vst3(args: Vst3RunArgs) {
             }
             header.request_type.store(0, Ordering::Release);
             continue;
+        }
+
+        // Drive the editor's IRunLoop timers/fds (nothing else calls the pump in 0.1.3, so DPF
+        // editors never paint). Note this shares the thread that answers audio blocks.
+        #[cfg(target_os = "linux")]
+        if vst3_gui_window.is_some() {
+            processor.gui_on_main_thread();
         }
 
         #[cfg(windows)]
