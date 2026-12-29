@@ -117,6 +117,10 @@ impl PluginFactory {
                 Err(_) => false,
             }
         };
+        // Linux VST3 modules must get ModuleEntry(handle) before GetPluginFactory (VST3 SDK
+        // "Module entry points"); DPF-based plugins crash in the factory without it.
+        #[cfg(target_os = "linux")]
+        let module_inited = module_inited || unsafe { linux_module_entry(&library, &module_path) };
 
         let get_factory: libloading::Symbol<unsafe extern "system" fn() -> *mut c_void> = unsafe {
             library
@@ -258,8 +262,32 @@ impl Drop for PluginFactory {
             {
                 let _ = exit_dll();
             }
+            #[cfg(target_os = "linux")]
+            if let Ok(module_exit) = self
+                .module
+                .get::<unsafe extern "C" fn() -> bool>(b"ModuleExit")
+            {
+                let _ = module_exit();
+            }
         }
     }
+}
+
+/// Calls a Linux VST3 module's `ModuleEntry` with its `dlopen` handle, if it exports one.
+#[cfg(target_os = "linux")]
+unsafe fn linux_module_entry(library: &libloading::Library, module_path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(entry) =
+        (unsafe { library.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry") })
+    else {
+        return false;
+    };
+    let Ok(path) = std::ffi::CString::new(module_path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // RTLD_NOLOAD returns the already-loaded handle (and bumps its refcount, matching the SDK).
+    let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
+    !handle.is_null() && unsafe { entry(handle) }
 }
 
 pub struct ClassInfo {
@@ -302,8 +330,40 @@ impl HostPlugFrame {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Class for HostPlugFrame {
     type Interfaces = (IPlugFrame,);
+}
+
+// Linux editors query IRunLoop from the IPlugFrame (VST3 SDK, "Linux Run Loop"); DPF asserts on
+// it. Delegate to the host's existing process-wide run loop.
+#[cfg(target_os = "linux")]
+impl Class for HostPlugFrame {
+    type Interfaces = (IPlugFrame, Linux::IRunLoop);
+}
+
+#[cfg(target_os = "linux")]
+impl Linux::IRunLoopTrait for HostPlugFrame {
+    unsafe fn registerEventHandler(
+        &self,
+        handler: *mut Linux::IEventHandler,
+        fd: Linux::FileDescriptor,
+    ) -> tresult {
+        unsafe { run_loop_register_event_handler(std::ptr::null_mut(), handler, fd) }
+    }
+    unsafe fn unregisterEventHandler(&self, handler: *mut Linux::IEventHandler) -> tresult {
+        unsafe { run_loop_unregister_event_handler(std::ptr::null_mut(), handler) }
+    }
+    unsafe fn registerTimer(
+        &self,
+        handler: *mut Linux::ITimerHandler,
+        ms: Linux::TimerInterval,
+    ) -> tresult {
+        unsafe { run_loop_register_timer(std::ptr::null_mut(), handler, ms) }
+    }
+    unsafe fn unregisterTimer(&self, handler: *mut Linux::ITimerHandler) -> tresult {
+        unsafe { run_loop_unregister_timer(std::ptr::null_mut(), handler) }
+    }
 }
 
 impl IPlugFrameTrait for HostPlugFrame {
