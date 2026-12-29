@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 #[test]
+#[ignore = "opens a visible AudioUnit window; run explicitly with --ignored"]
 fn au_gui_show_hide_with_apple_au() {
     let shm_name = format!("/maolan-au-gui-test-{}", std::process::id());
     let mapping = ShmMapping::create(&shm_name, SHM_SIZE).expect("create shm");

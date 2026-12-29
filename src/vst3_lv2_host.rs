@@ -388,6 +388,43 @@ impl Drop for Vst3GuiWindow {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+struct Vst3EditorPump {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+impl Vst3EditorPump {
+    fn new() -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("vst3-editor".to_string())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    crate::vst3::interfaces::pump_host_run_loop();
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            })
+            .expect("failed to spawn VST3 editor thread");
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+impl Drop for Vst3EditorPump {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(unix)]
 fn create_vst3_gui(
     processor: &crate::vst3::Vst3Processor,
@@ -1002,6 +1039,8 @@ pub fn run_vst3(args: Vst3RunArgs) {
 
     #[cfg(any(windows, unix))]
     let mut vst3_gui_window: Option<Vst3GuiWindow> = None;
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    let mut vst3_editor_pump = None;
 
     loop {
         if header.shutdown_request.load(Ordering::Acquire) != 0 {
@@ -1042,6 +1081,14 @@ pub fn run_vst3(args: Vst3RunArgs) {
                             match create_vst3_gui(&processor, plugin_path, ptr) {
                                 Ok(gw) => {
                                     vst3_gui_window = Some(gw);
+                                    #[cfg(any(
+                                        target_os = "linux",
+                                        target_os = "freebsd",
+                                        target_os = "openbsd"
+                                    ))]
+                                    {
+                                        vst3_editor_pump = Some(Vst3EditorPump::new());
+                                    }
                                     processor.gui_show()
                                 }
                                 Err(e) => Err(e),
@@ -1103,13 +1150,6 @@ pub fn run_vst3(args: Vst3RunArgs) {
             }
             header.request_type.store(0, Ordering::Release);
             continue;
-        }
-
-        // Drive the editor's IRunLoop timers/fds (nothing else calls the pump in 0.1.3, so DPF
-        // editors never paint). Note this shares the thread that answers audio blocks.
-        #[cfg(target_os = "linux")]
-        if vst3_gui_window.is_some() {
-            processor.gui_on_main_thread();
         }
 
         #[cfg(windows)]
@@ -1189,6 +1229,9 @@ pub fn run_vst3(args: Vst3RunArgs) {
             break;
         }
     }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    drop(vst3_editor_pump);
 }
 
 #[cfg(unix)]
