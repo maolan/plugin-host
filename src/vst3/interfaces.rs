@@ -55,11 +55,23 @@ pub fn pump_host_run_loop() {
         let event_calls = state
             .event_handlers
             .iter()
-            .map(|h| (h.handler, h.fd))
+            .filter(|h| h.handler != 0)
+            .map(|h| {
+                let handler = h.handler as *mut FUnknown;
+                // Keep the handler alive if another thread unregisters it during this callback.
+                unsafe {
+                    let _ = ((*(*handler).vtbl).addRef)(handler);
+                }
+                (h.handler, h.fd)
+            })
             .collect::<Vec<_>>();
         let mut timer_calls = Vec::new();
         for timer in &mut state.timer_handlers {
-            if now >= timer.next_tick {
+            if now >= timer.next_tick && timer.handler != 0 {
+                let handler = timer.handler as *mut FUnknown;
+                unsafe {
+                    let _ = ((*(*handler).vtbl).addRef)(handler);
+                }
                 timer_calls.push(timer.handler);
                 timer.next_tick = now + timer.interval;
             }
@@ -69,20 +81,18 @@ pub fn pump_host_run_loop() {
 
     for (handler, fd) in event_calls {
         let handler_ptr = handler as *mut Linux::IEventHandler;
-        if handler_ptr.is_null() {
-            continue;
-        }
+        let unknown = handler_ptr as *mut FUnknown;
         unsafe {
             ((*(*handler_ptr).vtbl).onFDIsSet)(handler_ptr, fd);
+            let _ = ((*(*unknown).vtbl).release)(unknown);
         }
     }
     for handler in timer_calls {
         let handler_ptr = handler as *mut Linux::ITimerHandler;
-        if handler_ptr.is_null() {
-            continue;
-        }
+        let unknown = handler_ptr as *mut FUnknown;
         unsafe {
             ((*(*handler_ptr).vtbl).onTimer)(handler_ptr);
+            let _ = ((*(*unknown).vtbl).release)(unknown);
         }
     }
 }
@@ -117,10 +127,10 @@ impl PluginFactory {
                 Err(_) => false,
             }
         };
-        // Linux VST3 modules must get ModuleEntry(handle) before GetPluginFactory (VST3 SDK
-        // "Module entry points"); DPF-based plugins crash in the factory without it.
-        #[cfg(target_os = "linux")]
-        let module_inited = module_inited || unsafe { linux_module_entry(&library, &module_path) };
+        // Linux and BSD VST3 modules must get ModuleEntry(handle) before GetPluginFactory
+        // (VST3 SDK "Module entry points"); DPF-based plugins crash in the factory without it.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+        let module_inited = module_inited || unsafe { unix_module_entry(&library, &module_path) };
 
         let get_factory: libloading::Symbol<unsafe extern "system" fn() -> *mut c_void> = unsafe {
             library
@@ -262,7 +272,7 @@ impl Drop for PluginFactory {
             {
                 let _ = exit_dll();
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
             if let Ok(module_exit) = self
                 .module
                 .get::<unsafe extern "C" fn() -> bool>(b"ModuleExit")
@@ -273,9 +283,9 @@ impl Drop for PluginFactory {
     }
 }
 
-/// Calls a Linux VST3 module's `ModuleEntry` with its `dlopen` handle, if it exports one.
-#[cfg(target_os = "linux")]
-unsafe fn linux_module_entry(library: &libloading::Library, module_path: &Path) -> bool {
+/// Calls a Linux or BSD VST3 module's `ModuleEntry` with its `dlopen` handle, if exported.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+unsafe fn unix_module_entry(library: &libloading::Library, module_path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(entry) =
         (unsafe { library.get::<unsafe extern "C" fn(*mut c_void) -> bool>(b"ModuleEntry") })
@@ -287,7 +297,15 @@ unsafe fn linux_module_entry(library: &libloading::Library, module_path: &Path) 
     };
     // RTLD_NOLOAD returns the already-loaded handle (and bumps its refcount, matching the SDK).
     let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD) };
-    !handle.is_null() && unsafe { entry(handle) }
+    if handle.is_null() {
+        return false;
+    }
+    let initialized = unsafe { entry(handle) };
+    // libloading's own reference keeps the module loaded until PluginFactory is dropped.
+    unsafe {
+        libc::dlclose(handle);
+    }
+    initialized
 }
 
 pub struct ClassInfo {
@@ -330,19 +348,19 @@ impl HostPlugFrame {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
 impl Class for HostPlugFrame {
     type Interfaces = (IPlugFrame,);
 }
 
-// Linux editors query IRunLoop from the IPlugFrame (VST3 SDK, "Linux Run Loop"); DPF asserts on
-// it. Delegate to the host's existing process-wide run loop.
-#[cfg(target_os = "linux")]
+// Linux and BSD editors query IRunLoop from the IPlugFrame (VST3 SDK, "Linux Run Loop"); DPF
+// asserts on it. Delegate to the host's existing process-wide run loop.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 impl Class for HostPlugFrame {
     type Interfaces = (IPlugFrame, Linux::IRunLoop);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 impl Linux::IRunLoopTrait for HostPlugFrame {
     unsafe fn registerEventHandler(
         &self,
@@ -1681,12 +1699,16 @@ mod tests {
 
     #[cfg(all(unix, not(miri)))]
     #[test]
-    fn get_module_path_returns_unix_shared_object_path() {
+    fn get_module_path_returns_native_module_path() {
         let bundle_path = unique_temp_dir("vst3-module").join("Example.vst3");
-        let module_path = bundle_path
-            .join("Contents")
-            .join("x86_64-linux")
-            .join("Example.so");
+        let module_path = if cfg!(target_os = "macos") {
+            bundle_path.join("Contents").join("MacOS").join("Example")
+        } else {
+            bundle_path
+                .join("Contents")
+                .join("x86_64-linux")
+                .join("Example.so")
+        };
         fs::create_dir_all(module_path.parent().expect("module parent"))
             .expect("create module directory");
         File::create(&module_path).expect("create module file");
@@ -1700,13 +1722,18 @@ mod tests {
 
     #[cfg(all(unix, not(miri)))]
     #[test]
-    fn get_module_path_errors_when_unix_module_is_missing() {
+    fn get_module_path_errors_when_native_module_is_missing() {
         let bundle_path = unique_temp_dir("missing-vst3").join("Missing.vst3");
         fs::create_dir_all(&bundle_path).expect("create bundle directory");
 
         let err = get_module_path(&bundle_path).expect_err("missing module should error");
 
-        assert!(err.contains("Missing.so"));
+        let module_name = if cfg!(target_os = "macos") {
+            "Missing"
+        } else {
+            "Missing.so"
+        };
+        assert!(err.contains(module_name));
 
         let _ = fs::remove_dir_all(bundle_path.parent().expect("bundle parent"));
     }

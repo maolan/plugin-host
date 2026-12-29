@@ -1771,7 +1771,7 @@ mod port_tests {
         _plugin: *const ClapPlugin,
         id: *const c_char,
     ) -> *const c_void {
-        if id == CLAP_EXT_AUDIO_PORTS.as_ptr() {
+        if unsafe { std::ffi::CStr::from_ptr(id) } == CLAP_EXT_AUDIO_PORTS {
             &raw const TEST_AUDIO_PORTS as *const _ as *const c_void
         } else {
             ptr::null()
