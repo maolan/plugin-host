@@ -126,6 +126,29 @@ pub struct ClapHost {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ClapColor {
+    pub alpha: u8,
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+}
+
+#[repr(C)]
+pub struct ClapTrackInfo {
+    pub flags: u64,
+    pub name: [c_char; 256],
+    pub color: ClapColor,
+    pub audio_channel_count: i32,
+    pub audio_port_type: *const c_char,
+}
+
+#[repr(C)]
+pub struct ClapHostTrackInfo {
+    pub get: Option<unsafe extern "C" fn(*const ClapHost, *mut ClapTrackInfo) -> bool>,
+}
+
+#[repr(C)]
 pub struct ClapPluginEntry {
     pub clap_version: ClapVersion,
     pub init: Option<unsafe extern "C" fn(*const c_char) -> bool>,
@@ -1320,6 +1343,34 @@ impl Drop for PluginInstance {
     }
 }
 
+fn write_track_name(info: &mut ClapTrackInfo, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let len = bytes.len().min(info.name.len() - 1);
+    info.name.fill(0);
+    for (destination, source) in info.name.iter_mut().zip(&bytes[..len]) {
+        *destination = *source as c_char;
+    }
+    info.flags = 1;
+    true
+}
+
+unsafe extern "C" fn host_track_info_get(_host: *const ClapHost, info: *mut ClapTrackInfo) -> bool {
+    if info.is_null() {
+        return false;
+    }
+    let Ok(name) = std::env::var("MAOLAN_TRACK_NAME") else {
+        return false;
+    };
+    unsafe { write_track_name(&mut *info, &name) }
+}
+
+static CLAP_HOST_TRACK_INFO: ClapHostTrackInfo = ClapHostTrackInfo {
+    get: Some(host_track_info_get),
+};
+
 unsafe extern "C" fn host_get_extension(
     _host: *const ClapHost,
     id: *const c_char,
@@ -1339,6 +1390,9 @@ unsafe extern "C" fn host_get_extension(
         b"clap.posix-fd-support" => &CLAP_HOST_POSIX_FD_SUPPORT as *const _ as *const c_void,
         b"clap.state" => &CLAP_HOST_STATE as *const _ as *const c_void,
         b"clap.resource-directory/1" => &CLAP_HOST_RESOURCE_DIRECTORY as *const _ as *const c_void,
+        b"clap.track-info/1" | b"clap.track-info.draft/1" => {
+            &CLAP_HOST_TRACK_INFO as *const _ as *const c_void
+        }
         _ => ptr::null(),
     }
 }
@@ -1943,6 +1997,22 @@ unsafe extern "C" fn event_capture_try_push(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_info_writes_a_nul_terminated_track_name() {
+        let mut info: ClapTrackInfo = unsafe { std::mem::zeroed() };
+        assert!(write_track_name(&mut info, "Guitar"));
+        assert_eq!(info.flags, 1);
+        let bytes = info
+            .name
+            .iter()
+            .take_while(|&&byte| byte != 0)
+            .map(|&byte| byte as u8)
+            .collect::<Vec<_>>();
+        assert_eq!(bytes, b"Guitar");
+        assert_eq!(info.name[6], 0);
+        assert!(!write_track_name(&mut info, ""));
+    }
 
     #[test]
     fn clap_state_streams_round_trip_bytes() {
