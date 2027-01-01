@@ -610,6 +610,7 @@ pub struct ParamInfo {
     pub min_value: f64,
     pub max_value: f64,
     pub default_value: f64,
+    pub current_value: Option<f64>,
 }
 
 pub struct PluginInstance {
@@ -1025,7 +1026,14 @@ impl PluginInstance {
                     let module = CStr::from_ptr(info.module.as_ptr())
                         .to_string_lossy()
                         .into_owned();
+                    let mut value = 0.0;
+                    // The live plugin supplied this ID and the output is valid for the call.
+                    let current_value = params
+                        .get_value
+                        .is_some_and(|get| get(self.plugin, info.id, &mut value))
+                        .then_some(value);
                     infos.push(ParamInfo {
+                        current_value,
                         id: info.id,
                         name,
                         module,

@@ -537,6 +537,16 @@ impl HostRuntime {
             offset += 24;
         }
 
+        // Older engines read only the metadata prefix. Keep it usable even
+        // when there is no space for the optional array of live values.
+        if params.len() <= (max_len - offset) / 8 {
+            for param in params {
+                let value = param.current_value.unwrap_or(f64::NAN);
+                // The capacity check covers the entire array, including unaligned entries.
+                unsafe { std::ptr::write_unaligned(scratch.add(offset).cast::<f64>(), value) };
+                offset += 8;
+            }
+        }
         Ok(offset)
     }
 
@@ -1129,6 +1139,63 @@ impl HostRuntime {
                             Err("CLAP audio port enumeration failed".to_string())
                         }
                     }
+                    maolan_plugin_protocol::protocol::REQUEST_CLAP_FLUSH_PARAMS => {
+                        if started_processing {
+                            set_thread_type(ThreadType::AudioThread);
+                            plugin.stop_processing();
+                            started_processing = false;
+                            set_thread_type(ThreadType::MainThread);
+                        }
+                        let Some(params_ptr) = params_ext else {
+                            header.request_status.store(2, Ordering::Release);
+                            let _ = self.events.signal_daw();
+                            header.request_type.store(0, Ordering::Release);
+                            continue;
+                        };
+                        let mut flush_events = EventBuffer::new();
+                        while let Some(ev) = param_ring.pop() {
+                            match ev.event_kind {
+                                PARAM_EVENT_MOD => {
+                                    flush_events.push_param_mod(
+                                        ev.param_index,
+                                        ev.value as f64,
+                                        ev.sample_offset,
+                                    );
+                                }
+                                PARAM_EVENT_GESTURE_BEGIN => {
+                                    flush_events
+                                        .push_param_gesture_begin(ev.param_index, ev.sample_offset);
+                                }
+                                PARAM_EVENT_GESTURE_END => {
+                                    flush_events
+                                        .push_param_gesture_end(ev.param_index, ev.sample_offset);
+                                }
+                                _ => {
+                                    flush_events.push_param_value(
+                                        ev.param_index,
+                                        ev.value as f64,
+                                        ev.sample_offset,
+                                    );
+                                }
+                            }
+                        }
+                        let input = flush_events.as_input_events();
+                        let mut flush_capture = EventCapture::new();
+                        let output = flush_capture.as_output_events();
+                        unsafe {
+                            if let Some(flush) = (*params_ptr).flush {
+                                flush(plugin.plugin_ptr(), &input, &output);
+                            }
+                        }
+                        for bytes in flush_capture.drain() {
+                            if bytes.len() >= std::mem::size_of::<ClapEventHeader>() {
+                                let header =
+                                    unsafe { &*(bytes.as_ptr() as *const ClapEventHeader) };
+                                self.echo_event_to_daw(header, &bytes, &echo_ring);
+                            }
+                        }
+                        Ok(())
+                    }
                     _ => Err(format!("Unknown request type: {req}")),
                 };
                 if req == 2
@@ -1151,6 +1218,7 @@ impl HostRuntime {
                         | 7
                         | maolan_plugin_protocol::protocol::REQUEST_CLAP_PARAMETERS
                         | maolan_plugin_protocol::protocol::REQUEST_CLAP_NOTE_NAMES
+                        | maolan_plugin_protocol::protocol::REQUEST_CLAP_FLUSH_PARAMS
                         | REQUEST_CLAP_AUDIO_PORTS
                 ) {
                     let _ = self.events.signal_daw();
@@ -1162,6 +1230,30 @@ impl HostRuntime {
             set_thread_type(ThreadType::MainThread);
 
             self.handle_idle_work(&plugin, params_ext, timer_ext);
+
+            // An editor can request a flush while the DAW sends no audio
+            // blocks. Service it here on the same thread that calls process.
+            if PARAMS_FLUSH_REQUESTED.swap(false, Ordering::AcqRel)
+                && let Some(params_ptr) = params_ext
+                // The params extension lives as long as the plugin instance.
+                && let Some(flush) = unsafe { (*params_ptr).flush }
+            {
+                let empty_in = crate::clap::empty_input_events();
+                let mut capture = EventCapture::new();
+                let output = capture.as_output_events();
+                set_thread_type(ThreadType::AudioThread);
+                // Both event lists remain live for this synchronous call.
+                unsafe { flush(plugin.plugin_ptr(), &empty_in, &output) };
+                set_thread_type(ThreadType::MainThread);
+                for bytes in capture.drain() {
+                    if bytes.len() >= std::mem::size_of::<ClapEventHeader>() {
+                        // Captured event bytes are not guaranteed to be aligned.
+                        let event =
+                            unsafe { bytes.as_ptr().cast::<ClapEventHeader>().read_unaligned() };
+                        self.echo_event_to_daw(&event, &bytes, &echo_ring);
+                    }
+                }
+            }
 
             let timeout_ms = self.next_timer_ms().min(100);
 
@@ -1315,27 +1407,6 @@ impl HostRuntime {
 
             let mut event_capture = EventCapture::new();
             let out_events = event_capture.as_output_events();
-
-            if PARAMS_FLUSH_REQUESTED.swap(false, Ordering::Acquire)
-                && let Some(params_ptr) = params_ext
-            {
-                unsafe {
-                    let flush = (*params_ptr).flush;
-                    if let Some(f) = flush {
-                        let empty_in = crate::clap::empty_input_events();
-                        let mut flush_capture = EventCapture::new();
-                        let flush_out = flush_capture.as_output_events();
-                        f(plugin.plugin_ptr(), &empty_in, &flush_out);
-
-                        for bytes in flush_capture.drain() {
-                            if bytes.len() >= std::mem::size_of::<ClapEventHeader>() {
-                                let h = &*(bytes.as_ptr() as *const ClapEventHeader);
-                                self.echo_event_to_daw(h, &bytes, &echo_ring);
-                            }
-                        }
-                    }
-                }
-            }
 
             let transport_state = unsafe { *transport_ref(ptr) };
             let clap_transport = clap_transport(&transport_state);
