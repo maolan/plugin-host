@@ -684,7 +684,7 @@ fn scan_bundle_descriptors(path: &Path, scan_capabilities: bool) -> Vec<ClapPlug
         request_callback: Some(host_request_callback),
     };
 
-    let library = match unsafe { Library::new(path) } {
+    let library = match unsafe { Library::new(crate::util::clap_library_path(path)) } {
         Ok(lib) => lib,
         Err(_) => return Vec::new(),
     };

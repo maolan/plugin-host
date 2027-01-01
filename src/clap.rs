@@ -632,8 +632,8 @@ impl PluginInstance {
             return Err(format!("plugin path does not exist: {plugin_path}"));
         }
 
-        let library =
-            unsafe { Library::new(path) }.map_err(|e| format!("failed to load library: {e}"))?;
+        let library = unsafe { Library::new(crate::util::clap_library_path(path)) }
+            .map_err(|e| format!("failed to load library: {e}"))?;
 
         let entry: libloading::Symbol<*const ClapPluginEntry> = unsafe {
             library
