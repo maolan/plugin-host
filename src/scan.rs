@@ -151,7 +151,7 @@ pub fn scan_clap_plugin(plugin_path: &str) -> ScanResult {
         };
     }
 
-    let library = match unsafe { libloading::Library::new(path) } {
+    let library = match unsafe { libloading::Library::new(crate::util::clap_library_path(path)) } {
         Ok(lib) => lib,
         Err(e) => {
             return ScanResult {
@@ -487,7 +487,7 @@ fn scan_clap_bundle(path: &Path, scan_capabilities: bool) -> Vec<ClapPluginInfo>
     };
     host.host_data = (&mut host as *mut ClapHost).cast::<c_void>();
 
-    let lib = match unsafe { libloading::Library::new(path) } {
+    let lib = match unsafe { libloading::Library::new(crate::util::clap_library_path(path)) } {
         Ok(l) => l,
         Err(_) => {
             return vec![ClapPluginInfo {
